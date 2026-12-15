@@ -1,12 +1,12 @@
 
---// SeoulV4 Loader v3
---// Cached / Parallel / Offline Fallback
+--// SeoulV4 Loader v4
+--// Core-compatible / Cached / Parallel / Offline Fallback
 
 --==================================================
 -- Configuration
 --==================================================
 
-local REPO   = "kEn840525/SeoulV4"
+local REPO = "kEn840525/SeoulV4"
 local BRANCH = "main"
 
 local RAW_BASE = ("https://raw.githubusercontent.com/%s/%s/"):format(REPO, BRANCH)
@@ -14,7 +14,8 @@ local API_BASE = ("https://api.github.com/repos/%s"):format(REPO)
 
 local HttpService = game:GetService("HttpService")
 
-local ENV = (type(getgenv) == "function" and getgenv()) or _G
+-- Core.lua uses _G.SeoulV4
+local ENV = _G
 
 local _spawn = (task and task.spawn) or spawn
 local _wait = (task and task.wait) or wait
@@ -243,13 +244,19 @@ local function classify(tree)
         end
     end
 
+    -- Core must execute first.
     table.sort(core, function(a, b)
-        if a == "src/core.lua" then
-            return true
-        end
+        local order = {
+            ["src/core.lua"] = 1,
+            ["src/draw.lua"] = 2,
+            ["src/gui.lua"] = 3
+        }
 
-        if b == "src/core.lua" then
-            return false
+        local oa = order[a] or 100
+        local ob = order[b] or 100
+
+        if oa ~= ob then
+            return oa < ob
         end
 
         return a < b
@@ -310,7 +317,6 @@ local function fetchAll(paths, shas)
 
     while pending > 0 do
         if nowMs() > deadline then
-
             for _, path in ipairs(toFetch) do
                 if not results[path] then
                     results[path] = {
@@ -361,7 +367,7 @@ if ENV.SeoulV4 and ENV.SeoulV4.Shutdown then
     pcall(ENV.SeoulV4.Shutdown)
 end
 
-ENV.SeoulV4 = {}
+ENV.SeoulV4 = nil
 
 --==================================================
 -- 1. Fetch Tree
@@ -397,13 +403,20 @@ local coreFiles, moduleFiles, shas = classify(tree)
 
 if #coreFiles == 0 then
     error(
-        "[SeoulV4] No core files found. Check repository/branch.",
+        "[SeoulV4] No core files found.",
+        0
+    )
+end
+
+if not shas["src/core.lua"] then
+    error(
+        "[SeoulV4] src/core.lua missing.",
         0
     )
 end
 
 --==================================================
--- 3. Load Core
+-- 3. Load Core Files
 --==================================================
 
 do
@@ -414,9 +427,7 @@ do
 
         if not result or not result.ok then
             error(
-                (
-                    "[SeoulV4] Core load failed %s: %s"
-                ):format(
+                ("[SeoulV4] Core load failed %s: %s"):format(
                     path,
                     snip(result and result.src, 160)
                 ),
@@ -430,11 +441,22 @@ do
 
         if not ok then
             error(
-                (
-                    "[SeoulV4] Core execution failed %s: %s"
-                ):format(path, tostring(err)),
+                ("[SeoulV4] Core execution failed %s: %s"):format(
+                    path,
+                    tostring(err)
+                ),
                 0
             )
+        end
+
+        -- Core must expose the shared instance.
+        if path == "src/core.lua" then
+            if type(ENV.SeoulV4) ~= "table" then
+                error(
+                    "[SeoulV4] core.lua did not expose _G.SeoulV4",
+                    0
+                )
+            end
         end
     end
 end
@@ -445,9 +467,9 @@ end
 
 local S = ENV.SeoulV4
 
-if not S or not S.LoadModule then
+if type(S) ~= "table" or type(S.LoadModule) ~= "function" then
     error(
-        "[SeoulV4] core.lua did not expose LoadModule",
+        "[SeoulV4] Core LoadModule unavailable.",
         0
     )
 end
@@ -483,14 +505,14 @@ local function notifyInfo(tag, msg)
 end
 
 --==================================================
--- 6. Start GUI
+-- 6. Start Core / GUI
 --==================================================
 
-if S.Start then
+if type(S.Start) == "function" then
     local ok, err = pcall(S.Start)
 
     if not ok then
-        notifyError("gui-start", err)
+        notifyError("start", err)
     end
 end
 
@@ -507,28 +529,7 @@ local function registerAll(files, fileShas)
     for _, path in ipairs(files) do
         local result = results[path]
 
-        if result and result.ok then
-            local ok, err = pcall(
-                S.LoadModule,
-                path,
-                result.src
-            )
-
-            if ok then
-                okCount = okCount + 1
-            else
-                failCount = failCount + 1
-
-                notifyError(
-                    "module-load",
-                    ("%s :: %s"):format(
-                        path,
-                        snip(err, 200)
-                    )
-                )
-            end
-
-        else
+        if not result or not result.ok then
             failCount = failCount + 1
 
             notifyError(
@@ -538,6 +539,41 @@ local function registerAll(files, fileShas)
                     snip(result and result.src, 160)
                 )
             )
+
+        else
+            local callOk, record = pcall(
+                S.LoadModule,
+                path,
+                result.src
+            )
+
+            -- Core.LoadModule returns a record even on
+            -- compile/load/contract failure.
+            if callOk
+                and type(record) == "table"
+                and type(record.Module) == "table"
+            then
+                okCount = okCount + 1
+            else
+                failCount = failCount + 1
+
+                local reason = callOk
+                    and (
+                        type(record) == "table"
+                        and record.LastError
+                        and record.LastError.message
+                        or "Module registration failed"
+                    )
+                    or tostring(record)
+
+                notifyError(
+                    "module-load",
+                    ("%s :: %s"):format(
+                        path,
+                        snip(reason, 200)
+                    )
+                )
+            end
         end
     end
 
@@ -565,15 +601,13 @@ saveIndex()
 -- 9. Refresh GUI
 --==================================================
 
-if S.Gui and S.Gui.Refresh then
+if S.Gui and type(S.Gui.Refresh) == "function" then
     pcall(S.Gui.Refresh)
 end
 
 notifyInfo(
     "load",
-    (
-        "%d core, %d modules ok, %d fail"
-    ):format(
+    ("%d core, %d modules ok, %d fail"):format(
         #coreFiles,
         okCount,
         failCount
@@ -605,7 +639,7 @@ function S.Refetch()
 
         -- Reset Existing Modules
 
-        if S.ResetModules then
+        if type(S.ResetModules) == "function" then
             S.ResetModules()
         end
 
@@ -628,15 +662,13 @@ function S.Refetch()
 
         -- Refresh GUI
 
-        if S.Gui and S.Gui.Refresh then
+        if S.Gui and type(S.Gui.Refresh) == "function" then
             pcall(S.Gui.Refresh)
         end
 
         notifyInfo(
             "reload",
-            (
-                "%d ok, %d fail, %dms"
-            ):format(
+            ("%d ok, %d fail, %dms"):format(
                 okc,
                 failc,
                 nowMs() - t0
